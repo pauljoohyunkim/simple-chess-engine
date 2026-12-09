@@ -440,6 +440,8 @@ static inline int SCE_Engine_QuiescenceNegamax(SCE_Engine* ptr_engine,
     return best_value;
 }
 
+// Minimum number of non-pawn, non-king pieces the side to move needs for NMP.
+#define SCE_NMP_MIN_NONPAWN_PIECES (2)
 #define HALF_MOVE_CUTOFF (100)
 #define SCE_EVAL_DRAW (0)
 #define SCE_EVAL_CHECKMATE (-100000)
@@ -508,13 +510,21 @@ static inline int SCE_Engine_AlphaBetaNegamax(SCE_Engine * ptr_engine,
 
     // NMP
     if (ptr_ctrl->use_nmp && depth > ptr_ctrl->nmp_reduction && ptr_ctrl->nmp_reduction > 0 && ply > 0 && !is_in_check) {
-        // TODO: Zugzwang Check
+        // Zugzwang guards:
+        //  1. No two null moves in a row.
+        //  2. Side to move needs enough non-pawn material (K+P and K+minor endings are zugzwang-prone).
+        //  3. Static eval must already be >= beta (null move is only worthwhile when we are "winning").
         const uint64_t to_move_occupancy = ctx->board.to_move == WHITE ? ctx->board.occupancy_w : ctx->board.occupancy_b;
         const uint64_t to_move_king = ctx->board.bitboards[ctx->board.to_move == WHITE ? W_KING : B_KING];
         const uint64_t to_move_pawn = ctx->board.bitboards[ctx->board.to_move == WHITE ? W_PAWN : B_PAWN];
+        const uint64_t to_move_nonpawn = to_move_occupancy ^ to_move_king ^ to_move_pawn;
 
-        // Check if nonpawn piece exists.
-        if (to_move_occupancy ^ to_move_king ^ to_move_pawn) {
+        const bool prev_was_null = ctx->board.history.count > 0U && ctx->board.history.moves[ctx->board.history.count - 1U] == EMPTY_MOVE;
+        const bool enough_material = COUNT_SET_BITS(to_move_nonpawn) >= SCE_NMP_MIN_NONPAWN_PIECES;
+        const int nmp_phase = ctx->eval_state.phase;
+        const int nmp_static_eval = (ctx->board.to_move == WHITE ? 1 : -1) * (ctx->eval_state.mg_score * nmp_phase + ctx->eval_state.eg_score * (TOTAL_PHASE_WEIGHT - nmp_phase)) / TOTAL_PHASE_WEIGHT;
+
+        if (!prev_was_null && enough_material && nmp_static_eval >= beta) {
             ret = SCE_Search_MakeMove_Wrapper(ctx, ptr_engine, EMPTY_MOVE);
             assert(ret == SCE_SUCCESS);
 
