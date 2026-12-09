@@ -358,7 +358,11 @@ static void* SCE_Search_Thread_Wrapper(void* arg) {
     printf("info string %s node count: %lu\n", task->role == SEARCH_TASK_MASTER ? "master" : "helper", task->ctx.node_count);
     pthread_mutex_unlock(task->ptr_stdout_mutex);
     #endif
-    free(task);
+    // Master task is kept alive so the manager thread can finish reading its published
+    // search state; the manager frees it after joining. Helpers are freed here.
+    if (task->role != SEARCH_TASK_MASTER) {
+        free(task);
+    }
 
     return NULL;
 }
@@ -375,12 +379,51 @@ static unsigned int calculate_npp_weight(const SCE_Context * ctx) {
     return val;
 }
 
+// Reconstructs the principal variation up to `depth` plies from the transposition table
+// and prints a single "info depth ... score cp ... pv ..." line. Must be called with
+// session->stdout_mutex held. Concurrent TT mutation is tolerated via checksum validation.
+static void SCE_UCI_PrintPVLine(const SCE_UCI_Session* session, unsigned int depth, int score) {
+    char uci_str[6] = { 0 };
+    SCE_Context ctx_pv;
+    memcpy(&ctx_pv, session->ctx, sizeof(SCE_Context));
+    SCE_ChessMoveList pv_movelist;
+    SCE_ChessMoveList_clear(&pv_movelist);
+
+    for (uint8_t current_depth = 0; current_depth < depth; current_depth++) {
+        uint64_t transposition_data = 0U;
+        const uint64_t zobrist_hash = SCE_Chessboard_ComputeZobristHash(&ctx_pv);
+        if (!SCE_Engine_GetTranspositionData(&transposition_data, session->ptr_engine, zobrist_hash) ||
+            transposition_data == 0ULL) {
+            break;
+        }
+        const SCE_ChessMove best_move = SCE_TT_GET_MOVE(transposition_data);
+        if (best_move == EMPTY_MOVE) {
+            break;
+        }
+        if (SCE_AddToMoveList(best_move, &pv_movelist) != SCE_SUCCESS) {
+            break;
+        }
+        if (SCE_MakeMove(&ctx_pv, best_move) != SCE_SUCCESS) {
+            break;
+        }
+    }
+
+    printf("info depth %u score cp %d pv ", depth, score);
+    for (unsigned int move_count = 0; move_count < pv_movelist.count; move_count++) {
+        SCE_MoveToUCIString(pv_movelist.moves[move_count], uci_str);
+        printf("%s ", uci_str);
+        memset(uci_str, '\0', sizeof(uci_str));
+    }
+    printf("\n");
+}
+
 static void* SCE_Search_Manager_Thread(void* arg) {
     struct timespec start, end;
     clock_gettime(CLOCK_MONOTONIC, &start);
 
     SCE_UCI_Session* session = (SCE_UCI_Session*) arg;
     SCE_ChessMove move = EMPTY_MOVE;
+    SCE_UCI_SearchTask* master_task = NULL;
     bool retry = false;
 
     pthread_mutex_lock(&session->context_mutex);
@@ -395,6 +438,12 @@ static void* SCE_Search_Manager_Thread(void* arg) {
     pthread_t helper_threads[SCE_MAX_THREADS] = { 0 };
     pthread_t master_thread;
     lazy_smp_search:
+    // Reset shared publication state for this attempt.
+    // Honor a user "stop" that arrived before this point instead of wiping it.
+    session->ptr_engine->stop_searching = __atomic_load_n(&session->stop_requested, __ATOMIC_ACQUIRE) != 0;
+    if (master_task) {
+        master_task->ctrl.score_update = false;
+    }
     for (uint i = 0; i < n_helper_threads; i++) {
         // Helper thread
         size_t task_alloc_size = sizeof(SCE_UCI_SearchTask);
@@ -454,18 +503,46 @@ static void* SCE_Search_Manager_Thread(void* arg) {
             task->ctrl.use_lmr = false;
         }
 	task->ctrl = *session->ptr_master_ctrl;
+        task->ctrl.score_update = false;
 
+        master_task = task;
         pthread_create(&master_thread, NULL, SCE_Search_Thread_Wrapper, (void*) task);
+    }
+
+    // Poll the master's published search state and emit live info lines as depths complete.
+    // The master sets stop_searching = true once the search has fully returned.
+    {
+        struct timespec poll_delay = { 0, 100000 }; // 100 microseconds
+        for (;;) {
+            if (master_task->ctrl.score_update) {
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                const int live_score = master_task->ctrl.score;
+                const unsigned int live_depth = master_task->ctrl.iter_depth;
+                master_task->ctrl.score_update = false;
+
+                pthread_mutex_lock(&session->stdout_mutex);
+                SCE_UCI_PrintPVLine(session, live_depth, live_score);
+                pthread_mutex_unlock(&session->stdout_mutex);
+            }
+            if (session->ptr_engine->stop_searching) {
+                break;
+            }
+            nanosleep(&poll_delay, NULL);
+        }
     }
 
     for (unsigned int i = 0; i < n_helper_threads; i++) {
         pthread_join(helper_threads[i], NULL);
     }
     pthread_join(master_thread, NULL);
+    free(master_task);
+    master_task = NULL;
 
     bool first_try_lmr = session->ptr_master_ctrl->use_lmr;
-    if (move == EMPTY_MOVE && retry == false && first_try_lmr == true) {
+    if (move == EMPTY_MOVE && retry == false && first_try_lmr == true &&
+        !__atomic_load_n(&session->stop_requested, __ATOMIC_ACQUIRE)) {
         // Search failed. Redo the search but disable LMR
+        // (skipped if the user issued "stop": do not relaunch a stopped search)
         session->ptr_master_ctrl->use_lmr = false;
         retry = true;
         pthread_mutex_lock(&session->stdout_mutex);
@@ -482,52 +559,8 @@ static void* SCE_Search_Manager_Thread(void* arg) {
     double exe_time = (end.tv_sec - start.tv_sec) + (end.tv_nsec - start.tv_nsec) / 1000000000.0;
 
     char uci_str[6] = { 0 };
-    // Info depth score and principal variation.
-    {
-        SCE_Return ret = SCE_SUCCESS;
-        pthread_mutex_lock(&session->stdout_mutex);
-        SCE_Context ctx_pv;
-        memcpy(&ctx_pv, session->ctx, sizeof(SCE_Context));
-        SCE_ChessMoveList pv_movelist;
-        SCE_ChessMoveList_clear(&pv_movelist);
-        for (uint8_t current_depth = 0; current_depth < search_depth; current_depth++) {
-            uint64_t transposition_data = 0U;
-
-            const uint64_t zobrist_hash = SCE_Chessboard_ComputeZobristHash(&ctx_pv);
-            bool tt_access_result = SCE_Engine_GetTranspositionData(&transposition_data, session->ptr_engine, zobrist_hash);
-            if (!tt_access_result || transposition_data == 0ULL) {
-                // Transposition data lookup failure. Give up trying to print principal variation.
-                printf("info string PV analysis failure. Skipping\n");
-                break;
-            }
-
-            const SCE_ChessMove best_move = SCE_TT_GET_MOVE(transposition_data);
-            if (best_move == EMPTY_MOVE) {
-                printf("info string Invalid move during PV analysis. Skipping\n");
-                break;
-            }
-            ret = SCE_AddToMoveList(best_move, &pv_movelist);
-            if (ret != SCE_SUCCESS) {
-                printf("info string Could not add move to PV movelist. Skipping\n");
-            }
-            ret = SCE_MakeMove(&ctx_pv, best_move);
-            if (ret != SCE_SUCCESS) {
-                printf("info string Could not make move to for PV analysis. Skipping\n");
-            }
-            const int pv_score = session->ptr_engine->eval_function(&ctx_pv, session->ptr_engine);
-
-            printf("info depth %d score cp %d pv ", current_depth+1, pv_score);
-            for (unsigned int move_count = 0; move_count < pv_movelist.count; move_count++) {
-                SCE_MoveToUCIString(pv_movelist.moves[move_count], uci_str);
-                printf("%s ", uci_str);
-                memset(uci_str, '\0', sizeof(uci_str));
-            }
-            printf("\n");
-        }
-        pthread_mutex_unlock(&session->stdout_mutex);
-    }
-
-
+    // The principal variation is now streamed live during the search (see poll loop above),
+    // so no end-of-search PV reconstruction is needed here.
 
 
     memset(uci_str, '\0', sizeof(uci_str));
@@ -538,6 +571,7 @@ static void* SCE_Search_Manager_Thread(void* arg) {
         pthread_mutex_unlock(&session->stdout_mutex);
     }
 
+    __atomic_store_n(&session->search_active, 0, __ATOMIC_RELEASE);
     return NULL;
 }
 
@@ -570,11 +604,13 @@ SCE_Return SCE_UCI_ParseGo(SCE_UCI_Session* session, const char * line) {
         }
     }
 
+    __atomic_store_n(&session->stop_requested, 0, __ATOMIC_RELEASE);
     session->ptr_engine->stop_searching = false;
     session->depth = depth;
 
     {
         pthread_t search_manager;
+        __atomic_store_n(&session->search_active, 1, __ATOMIC_RELEASE);
         pthread_create(&search_manager, NULL, SCE_Search_Manager_Thread, (void*) session);
         pthread_detach(search_manager);
     }

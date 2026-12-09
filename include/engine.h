@@ -79,6 +79,10 @@ typedef struct {
     bool use_nmp;
     int nmp_reduction;          // Set to 3 unless you know what you are doing.
     int aspirated_search_delta; // Aspiration window delta (50 default, 0 disables)
+    // Live search-state publication (master -> manager thread), lockless via release/acquire fence.
+    volatile bool score_update; // Flag (acts as the checksum); set true after score/iter_depth are written.
+    volatile int score;         // Score of the last completed iteration (cp).
+    volatile unsigned int iter_depth; // Depth of the last completed iteration.
     //bool check_timeout;
     //uint64_t time_limit;
 } SCE_Engine_SearchControl;

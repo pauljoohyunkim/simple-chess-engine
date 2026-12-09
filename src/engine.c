@@ -767,6 +767,13 @@ SCE_ChessMove SCE_Engine_IterativeDeepeningAlphaBetaBestMove(
         if (current_depth_best_move != EMPTY_MOVE) {
             last_completed_best_move = current_depth_best_move;
         }
+
+        // Publish the completed iteration for the manager thread (live info output).
+        // Data first, release fence, then flag — mirrors the lockless TT publish pattern.
+        ptr_ctrl->score = predicted_score;
+        ptr_ctrl->iter_depth = iter_depth;
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        ptr_ctrl->score_update = true;
     }
 
     return (last_completed_best_move != EMPTY_MOVE) ? last_completed_best_move : current_depth_best_move;
