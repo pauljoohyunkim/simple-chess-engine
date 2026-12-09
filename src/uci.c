@@ -439,7 +439,8 @@ static void* SCE_Search_Manager_Thread(void* arg) {
     pthread_t master_thread;
     lazy_smp_search:
     // Reset shared publication state for this attempt.
-    session->ptr_engine->stop_searching = false;
+    // Honor a user "stop" that arrived before this point instead of wiping it.
+    session->ptr_engine->stop_searching = __atomic_load_n(&session->stop_requested, __ATOMIC_ACQUIRE) != 0;
     if (master_task) {
         master_task->ctrl.score_update = false;
     }
@@ -538,8 +539,10 @@ static void* SCE_Search_Manager_Thread(void* arg) {
     master_task = NULL;
 
     bool first_try_lmr = session->ptr_master_ctrl->use_lmr;
-    if (move == EMPTY_MOVE && retry == false && first_try_lmr == true) {
+    if (move == EMPTY_MOVE && retry == false && first_try_lmr == true &&
+        !__atomic_load_n(&session->stop_requested, __ATOMIC_ACQUIRE)) {
         // Search failed. Redo the search but disable LMR
+        // (skipped if the user issued "stop": do not relaunch a stopped search)
         session->ptr_master_ctrl->use_lmr = false;
         retry = true;
         pthread_mutex_lock(&session->stdout_mutex);
@@ -568,6 +571,7 @@ static void* SCE_Search_Manager_Thread(void* arg) {
         pthread_mutex_unlock(&session->stdout_mutex);
     }
 
+    __atomic_store_n(&session->search_active, 0, __ATOMIC_RELEASE);
     return NULL;
 }
 
@@ -600,11 +604,13 @@ SCE_Return SCE_UCI_ParseGo(SCE_UCI_Session* session, const char * line) {
         }
     }
 
+    __atomic_store_n(&session->stop_requested, 0, __ATOMIC_RELEASE);
     session->ptr_engine->stop_searching = false;
     session->depth = depth;
 
     {
         pthread_t search_manager;
+        __atomic_store_n(&session->search_active, 1, __ATOMIC_RELEASE);
         pthread_create(&search_manager, NULL, SCE_Search_Manager_Thread, (void*) session);
         pthread_detach(search_manager);
     }

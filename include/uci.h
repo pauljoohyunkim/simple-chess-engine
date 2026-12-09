@@ -20,6 +20,8 @@ typedef struct {
     SCE_Engine* ptr_engine;
     size_t n_helper_threads;
     unsigned int depth;
+    volatile int stop_requested; // Set by UCI "stop"/quit; cleared by "go".
+    volatile int search_active; // Non-zero while a detached search manager is running.
     SCE_Engine_SearchControl* ptr_master_ctrl;
     bool use_dynamic_deepening;
 } SCE_UCI_Session;

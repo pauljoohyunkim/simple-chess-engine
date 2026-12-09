@@ -1,3 +1,4 @@
+#include <unistd.h>
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -86,6 +87,12 @@ int main() {
         } else if (strncmp(line, "go", 2) == 0) {
             ret = SCE_UCI_ParseGo(&session, line);
             continue;
+        } else if (strncmp(line, "stop", 4) == 0) {
+            // Signal the running search (if any) to abort. The manager thread polls
+            // stop_searching and will fall through to printing bestmove.
+            __atomic_store_n(&session.stop_requested, 1, __ATOMIC_RELEASE);
+            session.ptr_engine->stop_searching = true;
+            continue;
         } else if (strncmp(line, "print", 5) == 0) {
             pthread_mutex_lock(&session.stdout_mutex);
             ret = SCE_Chessboard_print(&ctx, WHITE);
@@ -96,6 +103,13 @@ int main() {
             break;
         }
         //fflush(stdout);
+    }
+
+    // Abort any running search and wait for it to finish before freeing the engine.
+    while (__atomic_load_n(&session.search_active, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&session.stop_requested, 1, __ATOMIC_RELEASE);
+        engine.stop_searching = true;
+        usleep(1000);
     }
 
     SCE_Engine_release(&engine);
