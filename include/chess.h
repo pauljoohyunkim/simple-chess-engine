@@ -220,6 +220,8 @@ typedef struct SCE_Context {
     // For Engine
     uint8_t depth;
     uint8_t current_search_depth;
+    // Best move found at the root by the current search (kept outside the TT so it cannot be evicted).
+    uint16_t root_best_move;
     SCE_EvalState eval_state;
     #ifdef NODE_COUNT
     unsigned long node_count;

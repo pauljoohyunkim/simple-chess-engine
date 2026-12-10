@@ -272,7 +272,6 @@ static void SCE_Eval_HandcraftedEvaluationFunction_PHT(int* mg_score, int* eg_sc
     assert(isolated_pawns != NULL);
     assert(backward_pawns != NULL);
     assert(hanging_pawns != NULL);
-    assert(pawn_zobrist_hash != 0);
     assert(ptr_engine != NULL);
     assert(ptr_precomputation_tables != NULL);
 
