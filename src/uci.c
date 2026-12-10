@@ -417,6 +417,34 @@ static void SCE_UCI_PrintPVLine(const SCE_UCI_Session* session, unsigned int dep
     printf("\n");
 }
 
+// Last-resort move choice: first legal move of the root position, preferring captures/promotions.
+// Used only when the search failed to produce a move, so we never send "0000".
+static SCE_ChessMove SCE_UCI_FallbackMove(SCE_UCI_Session* session) {
+    SCE_ChessMove fallback = EMPTY_MOVE;
+    pthread_mutex_lock(&session->context_mutex);
+    SCE_Context* tmp = (SCE_Context*) aligned_alloc(64, (sizeof(SCE_Context) + 63) & ~(size_t)63);
+    if (tmp != NULL) {
+        memcpy(tmp, session->ctx, sizeof(SCE_Context));
+        SCE_ChessMoveList moves;
+        if (SCE_ChessMoveList_clear(&moves) == SCE_SUCCESS &&
+            SCE_GeneratePseudoLegalMoves(&moves, tmp, false) == SCE_SUCCESS) {
+            for (uint i = 0U; i < moves.count; i++) {
+                const SCE_ChessMove m = moves.moves[i];
+                if (SCE_MakeMove(tmp, m) != SCE_SUCCESS) continue;
+                SCE_UnmakeMove(tmp);
+                if (fallback == EMPTY_MOVE) fallback = m;
+                if (m & (SCE_CHESSMOVE_FLAG_CAPTURE | SCE_CHESSMOVE_FLAG_FILTER_PROMOTION)) {
+                    fallback = m;
+                    break;
+                }
+            }
+        }
+        free(tmp);
+    }
+    pthread_mutex_unlock(&session->context_mutex);
+    return fallback;
+}
+
 static void* SCE_Search_Manager_Thread(void* arg) {
     struct timespec start, end;
     clock_gettime(CLOCK_MONOTONIC, &start);
@@ -557,6 +585,13 @@ static void* SCE_Search_Manager_Thread(void* arg) {
 
     clock_gettime(CLOCK_MONOTONIC, &end);
     double exe_time = (end.tv_sec - start.tv_sec) + (end.tv_nsec - start.tv_nsec) / 1000000000.0;
+
+    if (move == EMPTY_MOVE) {
+        move = SCE_UCI_FallbackMove(session);
+        pthread_mutex_lock(&session->stdout_mutex);
+        printf("info string Search returned no move. Using fallback legal move\n");
+        pthread_mutex_unlock(&session->stdout_mutex);
+    }
 
     char uci_str[6] = { 0 };
     // The principal variation is now streamed live during the search (see poll loop above),

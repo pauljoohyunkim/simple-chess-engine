@@ -113,6 +113,7 @@ SCE_Return SCE_Context_init(SCE_Context* ctx, const SCE_Precomputation_Tables * 
     ctx->board.pawn_zobrist_hash = SCE_Chessboard_ComputePawnZobristHash(ctx);
     ctx->depth = 0U;
     ctx->current_search_depth = 0U;
+    ctx->root_best_move = 0U;
     #ifdef NODE_COUNT
     ctx->node_count = 0U;
     #endif

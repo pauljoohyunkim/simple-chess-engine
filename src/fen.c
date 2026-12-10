@@ -245,7 +245,6 @@ SCE_Return SCE_Chessboard_FEN_setup(SCE_Context* ctx, const char * fen) {
                                 ctx->board.bitboards[B_QUEEN] |
                                 ctx->board.bitboards[B_KING];
         if (ctx->board.zobrist_hash == 0) return SCE_INTERNAL_ERROR;
-        if (ctx->board.pawn_zobrist_hash == 0) return SCE_INTERNAL_ERROR;
     return SCE_SUCCESS;
 }
 

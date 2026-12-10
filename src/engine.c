@@ -617,6 +617,11 @@ static inline int SCE_Engine_AlphaBetaNegamax(SCE_Engine * ptr_engine,
             return DUMMY_VALUE_FROM_STOPPING_SEARCH;
         }
 
+        if (ply == 0 && (ctx->root_best_move == EMPTY_MOVE || score > alpha)) {
+            // Root: seed with the first legal move, then track improvements (beta cutoffs included).
+            ctx->root_best_move = move;
+        }
+
         if (score >= beta) { 
             if (score > SCE_MATE_THRESHOLD) {
                 SCE_Engine_AddTransposition(ptr_engine, ctx->board.zobrist_hash, score + ply, depth, move, SCE_TF_BETA);
@@ -721,6 +726,7 @@ SCE_ChessMove SCE_Engine_IterativeDeepeningAlphaBetaBestMove(
     SCE_ChessMove last_completed_best_move = EMPTY_MOVE;
     SCE_ChessMove current_depth_best_move = EMPTY_MOVE;
     int predicted_score = 0;
+    ctx->root_best_move = EMPTY_MOVE;
 
     for (uint iter_depth = ptr_ctrl->start_depth; iter_depth <= ctx->depth; iter_depth++) {
         int alpha = SCE_ALPHA_INITIAL;
@@ -741,7 +747,14 @@ SCE_ChessMove SCE_Engine_IterativeDeepeningAlphaBetaBestMove(
 
             // Time cutoff hit: Abort immediately and return last COMPLETED depth move
             if (ptr_engine->stop_searching) {
-                return (last_completed_best_move != EMPTY_MOVE) ? last_completed_best_move : current_depth_best_move;
+                if (last_completed_best_move != EMPTY_MOVE) return last_completed_best_move;
+                if (current_depth_best_move != EMPTY_MOVE) return current_depth_best_move;
+                return (SCE_ChessMove) ctx->root_best_move;
+            }
+
+            // Prefer the root move tracked by the search itself over the (evictable) TT entry.
+            if (ctx->root_best_move != EMPTY_MOVE) {
+                current_depth_best_move = (SCE_ChessMove) ctx->root_best_move;
             }
 
             uint64_t transposition_data;
@@ -750,7 +763,7 @@ SCE_ChessMove SCE_Engine_IterativeDeepeningAlphaBetaBestMove(
             }
 
             SCE_ChessMove tt_move = SCE_TT_GET_MOVE(transposition_data);
-            if (tt_move != EMPTY_MOVE) {
+            if (tt_move != EMPTY_MOVE && ctx->root_best_move == EMPTY_MOVE) {
                 current_depth_best_move = tt_move;
             }
             
@@ -786,5 +799,7 @@ SCE_ChessMove SCE_Engine_IterativeDeepeningAlphaBetaBestMove(
         ptr_ctrl->score_update = true;
     }
 
-    return (last_completed_best_move != EMPTY_MOVE) ? last_completed_best_move : current_depth_best_move;
+    if (last_completed_best_move != EMPTY_MOVE) return last_completed_best_move;
+    if (current_depth_best_move != EMPTY_MOVE) return current_depth_best_move;
+    return (SCE_ChessMove) ctx->root_best_move;
 }
